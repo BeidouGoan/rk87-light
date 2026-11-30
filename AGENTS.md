@@ -50,6 +50,26 @@ shortcuts. Re-run interaction checks after any UI edit.
 
 ## 3. Architecture notes (learned the hard way)
 
+### Connection modes (critical)
+- Lighting config works **ONLY in wired USB mode**, where the keyboard enumerates as
+  `258A:00EF` with an `0xFF00` vendor page. In 2.4G mode it becomes a Compx
+  `25A7:FA70` "2.4G Wireless Receiver" with vendor pages `FF01`/`FF02`; in Bluetooth
+  mode it is a BLE HID device. The `0x0A` lighting report does not exist in those
+  modes, so wiring a new VID/PID into `find_keyboard()` will NOT enable lighting —
+  the protocol is different. Upstream Rangoli has multiple open issues confirming
+  wireless modes are unsupported. Never claim 2.4G/BT lighting works.
+- On connection failure, show the error ON the drawn surface (red pill + on-canvas
+  banner). The app root is an offscreen proxy, so a default `messagebox` appears
+  off-screen and looks like a hang.
+- Startup runs `_detect_24g()` (read-only) via `CompxReceiver`: finds `25A7:FA70`,
+  reads the 0x06 echo frame, probes liveness by echoing an opcode. The 0x06 report
+  is a mirror register (write opcode → byte[1] echoes it, rest constant
+  `02 00 00 00 10 CA 6F`); it is NOT battery data. Do NOT read a battery % from it.
+- Verified 2026-11-30: public Areson/ATK GetPower (0x08/0x04 + checksum) works on
+  mouse receivers (FA07/FA08) but gives NO reply on this keyboard receiver FA70.
+  Only report 0x06 (17 bytes) accepts writes on FA70. Absence of a 2.4G receiver
+  (wired mode) is normal and must stay quiet — never raise an error banner for it.
+
 ### HID transport
 - The H87 exposes TWO vendor-defined collections with `usage_page == 0xFF00`: Col03
   (GET_FEATURE returns `read error`) and Col05 (works). Always filter by `Col05` in the
