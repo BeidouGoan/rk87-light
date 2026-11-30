@@ -22,6 +22,7 @@ SAFETY (important):
 from __future__ import annotations
 
 import threading
+import time
 from dataclasses import dataclass
 from typing import Optional
 
@@ -296,6 +297,126 @@ class MockController:
     def apply(self, mode_bit, brightness, animation, sleep, colour=(255, 255, 255), random_colours=False):
         self._last = build_light_buffer(mode_bit, brightness, animation, sleep, colour, random_colours)
         return bytes(self._last)
+
+
+# ---------------------------------------------------------------------------
+# 2.4G receiver — identity + liveness only (NO battery, NO config writes)
+# ---------------------------------------------------------------------------
+VID_COMPX = 0x25A7
+PID_COMPX_24G = 0xFA70
+REPORT_ECHO = 0x06
+ECHO_FRAME_LEN = 17
+
+
+class CompxInfo:
+    def __init__(self, path: bytes, product: str, manufacturer: str,
+                 firmware_rev: int, interface_number: int):
+        self.path = path
+        self.product = product
+        self.manufacturer = manufacturer
+        self.firmware_rev = firmware_rev
+        self.interface_number = interface_number
+
+    @property
+    def identity(self) -> str:
+        return f"{VID_COMPX:04X}:{PID_COMPX_24G:04X} · {self.product}"
+
+
+def find_compx_receiver() -> CompxInfo:
+    """Find the Compx 2.4G wireless receiver (25A7:FA70) vendor command collection.
+
+    This is the receiver identity seen when the RK-H87 is in 2.4G mode.  It is
+    NOT a lighting channel: no 0x0A lighting report exists here.  We only use it
+    to report "receiver online" and to honestly tell the user that lighting and
+    battery configuration are unavailable in 2.4G mode.
+    """
+    if hid is None:
+        raise RuntimeError("缺少 hidapi 模块，请先安装: pip install hidapi")
+    for dev in hid.enumerate():
+        if dev.get("vendor_id") != VID_COMPX:
+            continue
+        if dev.get("product_id") != PID_COMPX_24G:
+            continue
+        if dev.get("usage_page") != 0xFF02:
+            continue
+        return CompxInfo(
+            path=dev["path"],
+            product=dev.get("product_string") or "2.4G Wireless Receiver",
+            manufacturer=dev.get("manufacturer_string") or "Compx",
+            firmware_rev=dev.get("release_number", 0),
+            interface_number=dev.get("interface_number", 0),
+        )
+    raise DeviceNotFound("未找到 Compx 2.4G 接收器 (VID_25A7 / PID_FA70 / usage 0xFF02)")
+
+
+class CompxReceiver:
+    """Read-only/liveness probe for the Compx 2.4G receiver.
+
+    SAFETY: this class NEVER writes a configuration, lighting, DPI or firmware
+    report.  The only write it performs is an echo probe on report 0x06, whose
+    payload is a mirror register: GET_FEATURE returns the opcode we just wrote
+    in byte[1], with all other bytes constant.  No hardware setting is changed.
+
+    Verified on real hardware 2026-11-30: the echo frame is
+    06 <opcode> 02 00 00 00 10 CA 6F and does NOT contain battery data.
+    """
+
+    def __init__(self, info: CompxInfo | None = None):
+        self.info = info or find_compx_receiver()
+        self._dev = None
+        self._lock = threading.RLock()
+
+    @property
+    def alive(self) -> bool:
+        return self._dev is not None
+
+    def open(self) -> None:
+        if hid is None:
+            raise RuntimeError("缺少 hidapi 模块")
+        with self._lock:
+            dev = hid.device()
+            dev.open_path(self.info.path)
+            try:
+                dev.set_nonblocking(1)
+            except Exception:
+                pass
+            self._dev = dev
+
+    def close(self) -> None:
+        with self._lock:
+            if self._dev is not None:
+                try:
+                    self._dev.close()
+                finally:
+                    self._dev = None
+
+    def read_echo(self) -> bytes:
+        """GET_FEATURE(0x06, 17) — pure read. Returns the mirror frame."""
+        with self._lock:
+            if self._dev is None:
+                self.open()
+            return bytes(self._dev.get_feature_report(REPORT_ECHO, ECHO_FRAME_LEN))
+
+    def probe_online(self) -> bool:
+        """Echo probe: write opcode 0x04 to the mirror register, read it back.
+
+        Returns True iff byte[1] echoes the opcode — proof the receiver is live.
+        No device configuration is modified; the register only mirrors the byte.
+        """
+        opcode = 0x04
+        frame = bytearray(ECHO_FRAME_LEN)
+        frame[0] = REPORT_ECHO
+        frame[1] = opcode
+        frame[-1] = (0x55 - sum(frame[:-1])) & 0xFF
+        with self._lock:
+            if self._dev is None:
+                self.open()
+            written = self._dev.send_feature_report(bytes(frame))
+            if written != ECHO_FRAME_LEN:
+                return False
+            time.sleep(0.05)
+            back = self._dev.get_feature_report(REPORT_ECHO, ECHO_FRAME_LEN)
+            return bool(back and len(back) > 1 and back[1] == opcode)
 
 
 if __name__ == "__main__":
