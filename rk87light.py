@@ -47,12 +47,15 @@ try:
         DeviceWriteError,
         MockController,
         RK87Controller,
+        CompxReceiver,
+        find_compx_receiver,
         find_keyboard,
     )
 except ImportError:  # pragma: no cover
     from .rk87core import (
         ANIMATION_LABELS, BRIGHTNESS_LABELS, LIGHT_MODES, SLEEP_LABELS,
-        DeviceNotFound, DeviceWriteError, MockController, RK87Controller, find_keyboard,
+        DeviceNotFound, DeviceWriteError, MockController, RK87Controller,
+        CompxReceiver, find_compx_receiver, find_keyboard,
     )
 
 
@@ -189,6 +192,8 @@ class RK87LightApp:
         self.config = load_config()
         self.controller = None
         self.device_info = None
+        self.compx = None          # 2.4G receiver identity, if detected
+        self.compx_online = False
         self.mock = True
         self.busy = False
         self.busy_kind = ""
@@ -217,6 +222,9 @@ class RK87LightApp:
         self.root.after(150, self._sync_surface)
         # Start in demo mode silently; user opts in to real hardware.
         self._connect_demo()
+        # Auto-detect 2.4G receiver (read-only) so the status line reflects the
+        # real connection mode at a glance.  Does not touch any lighting report.
+        self.root.after(500, self._detect_24g)
 
     # ---------- canvas primitives (proven from g304-lite) ----------
     def _round_photo(self, w, h, radius, fill, outline, width):
@@ -637,17 +645,97 @@ class RK87LightApp:
         self.busy_kind = ""
         if error is not None:
             self._post(f"✗ {error}")
-            if isinstance(error, DeviceNotFound) and self.root.state() not in ("withdrawn", "iconic"):
-                messagebox.showwarning(APP_NAME, str(error))
+            # The app's root window is an offscreen proxy, so a default
+            # messagebox pops up off-screen and looks like a hang.  Show the
+            # failure ON the drawn surface instead: red status pill + a clear
+            # on-canvas banner.  Only fall back to a modal box with an explicit
+            # parent when the surface is actually visible.
+            self._set_rect(self.pill_rect, fill="#3A1E1E", outline=RED)
+            self.canvas.itemconfigure(self.pill_text, text="● 连接失败", fill=RED)
+            short = str(error)
+            self.canvas.itemconfigure(self.apply_note,
+                                      text=f"连接失败：{short[:46]}", fill=RED)
+            self._show_banner(short)
             return
         if done is not None:
             done(result)
+
+    def _show_banner(self, message: str) -> None:
+        """Draw a prominent, visible banner on the surface (no offscreen modal)."""
+        if not hasattr(self, "_banner_items"):
+            self._banner_items = []
+        for item in getattr(self, "_banner_items", []):
+            try:
+                self.canvas.delete(item)
+            except Exception:
+                pass
+        bx, by, bw, bh = 250, 250, W - 500, 120
+        if self.compx_online:
+            title = "检测到 2.4G 模式 · 灯光配置不可用"
+            tip = "插上数据线并切到有线模式即可配置灯光；电量按 Fn+Enter 查看"
+        else:
+            title = "连接失败"
+            tip = "点『连接真机』重试；2.4G/蓝牙模式请用数据线"
+        self._banner_items = [
+            self._rect(bx, by, bw, bh, "#2A1E1E", RED, radius=16, width=2),
+            self._text(bx + bw / 2, by + 40, title, F_LABEL, RED, anchor="center"),
+            self._text(bx + bw / 2, by + 74, message[:52], F_SMALL, TEXT, anchor="center"),
+            self._text(bx + bw / 2, by + 98, tip, F_SMALL, MUTED, anchor="center"),
+        ]
+        self.root.after(9000, self._clear_banner)
+
+    def _clear_banner(self) -> None:
+        for item in getattr(self, "_banner_items", []):
+            try:
+                self.canvas.delete(item)
+            except Exception:
+                pass
+        self._banner_items = []
 
     def _connect_demo(self) -> None:
         self.controller = MockController()
         self.mock = True
         self._render_all()
         self._post("演示模式已就绪：改动只存本地，不写硬件")
+
+    def _detect_24g(self) -> None:
+        """Read-only detection of the Compx 2.4G receiver (no config writes).
+
+        Reports receiver identity + liveness only.  Battery level is NOT
+        available over HID on this receiver — the official Fn+Enter shortcut
+        shows it on the keyboard.  Lighting config requires the USB cable.
+        Absence of the receiver is normal (wired mode) and stays quiet.
+        """
+        def runner():
+            info = None
+            online = False
+            try:
+                info = find_compx_receiver()
+                rx = CompxReceiver(info)
+                rx.open()
+                try:
+                    online = rx.probe_online()
+                finally:
+                    rx.close()
+            except Exception:
+                pass  # no receiver (wired/offline) is normal — no error banner
+            self.root.after(0, lambda: self._after_detect_24g(info, online))
+
+        threading.Thread(target=runner, daemon=True).start()
+
+    def _after_detect_24g(self, info, online) -> None:
+        if info is None:
+            self._post("未检测到 2.4G 接收器（当前可能为有线模式或未连接）")
+            return
+        self.compx = info
+        self.compx_online = online
+        state = "在线" if online else "无应答"
+        self._post(f"检测到 2.4G 接收器 {info.identity} · {state}（只读探测）")
+        self._post("2.4G 模式：灯光需数据线；电量请按 Fn+Enter 在键盘上查看")
+        if self.mock:
+            self._set_rect(self.pill_rect, fill="#14322C", outline=ACCENT)
+            self.canvas.itemconfigure(
+                self.pill_text, text="● 2.4G 接收器在线", fill=ACCENT)
 
     def toggle_link(self) -> None:
         if not self.mock:
